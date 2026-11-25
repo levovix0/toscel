@@ -3,48 +3,54 @@ import pkg/sigui/[uibase, mouseArea, animations]
 import ./[colors, fonts, transitions, icons]
 
 type
-  MenuEntry* = object
-    ## a single row of a dropdown menu.
-    ## note: the fields are plain values and procs (not properties),
-    ## because entries are re-evaluated every time the menu is opened.
-    ## todo: make it an auto-composable Uiobj instead to be consistent with the rest of sigui (doing data models required thought-out support in sigui and massive refactoring)
-    ## todo: allow to compose MenuEntry inside MenuEntry (submenus)
-    text*: string
-    shortcut*: string
+  MenuEntry* = ref object of MouseArea
+    ## a single row of a Menu.
+    ## click is taken as `clicked` only while `enabled`
+    text*: Property[string]
+    shortcut*: Property[string]
       ## hint displayed on the right (e.g. "Ctrl+O"),
       ## registering the actual keybinding is up to the application
-    checkable*: bool
-    checked*: proc(): bool = nil
-      ## for checkable entries, evaluated when the menu opens;
-      ## the action is responsible for changing the underlying state
-    disabled*: proc(): bool = nil
-      ## nil = always enabled, evaluated when the menu opens
-    action*: proc()  # todo: use clicked*: Event[void]
-    isSeparator*: bool
+    checkable*: Property[bool]
+    checked*: Property[bool]
+    enabled*: Property[bool] = true.property
+
+    menu*: Menu
+      ## the menu this entry is a row of
+
+    contentW: Property[float32]
+      ## width needed to fit the entry, the menu is as wide as the widest one
+
+  MenuSeparator* = ref object of Uiobj
+    ## a thin line between groups of entries of a Menu
+
+  Menu* = ref object of Uiobj
+    ## a vertical list of MenuEntry and MenuSeparator (its childs), a dropdown menu.
+    ## composed inside a MenuButton, or used on its own
+    opened*: Property[bool]
+    ownerArea*: Uiobj
+      ## clicks inside this object don't close the menu, e.g. the menubar of the menu
 
   MenuButton* = ref object of MouseArea
-    ## a menubar button that opens a dropdown menu with `entries`
+    ## a menubar button that opens its `menu`,
+    ## the entries of the menu are composed inside the button
     text*: Property[string]
-    entries*: Property[seq[MenuEntry]]
     opened*: Property[bool]
-
-    menuBar: MenuBar
-    index: int
+    menu*: Menu
 
   MenuBar* = ref object of Uiobj
     ## horizontal menubar: a row of MenuButtons with dropdown menus,
-    ## only one menu is opened at a time
+    ## only one menu is opened at a time.
+    ## Its childs are MenuButtons, `openedIndex` is the index of a button among them
     openedIndex*: Property[int] = (-1).property
       ## index of the menu that is currently opened, -1 = closed
 
-    buttons: seq[MenuButton]
+    syncing: bool
 
+registerComponent MenuEntry
+registerComponent MenuSeparator
+registerComponent Menu
 registerComponent MenuButton
 registerComponent MenuBar
-
-
-proc menuSeparator*(): MenuEntry =
-  MenuEntry(isSeparator: true)
 
 
 const menuFontSize = 13'f32
@@ -54,30 +60,196 @@ const menuCheckAreaWidth = 16'f32
 const menuShortcutGap = 16'f32
 
 
-proc adjustButtonSize(this: MenuButton) =
-  let font = font_default.withSize(menuFontSize)
-  this.w[] = 2 * 7 + font.layoutBounds(this.text[]).x
+proc pressedInside(obj: Uiobj): bool =
+  ## whether the mouse was pressed inside `obj`
+  let pos = obj.root.mouseState.pos - obj.globalXy
+  pos.x in 0'f32..obj.w[] and pos.y in 0'f32..obj.h[]
 
 
-proc layoutButtons(this: MenuBar) =
-  var x = 0'f32
-  for button in this.buttons:
-    button.x[] = x
-    x += button.w[]
-  this.w[] = x
+proc isRow(obj: Uiobj): bool =
+  obj of MenuEntry or obj of MenuSeparator
 
 
-proc openMenu(this: MenuButton) =
-  this.menuBar.openedIndex[] = this.index
+proc layoutRows(this: Menu, removed: Uiobj = nil) =
+  ## rows go one under another, as wide as the menu, and the menu is as wide as the widest row.
+  ## called when rows are added, removed or change their content
+  var y = menuPad
+  var w = 0'f32
+  for row in this.childs:
+    if row == removed or not row.isRow(): continue
+    if row of MenuEntry:
+      w = max(w, row.MenuEntry.contentW[])
+    y += row.h[]
+
+  this.w[] = w + menuPad * 2
+  this.h[] = y + menuPad
+
+  y = menuPad
+  for row in this.childs:
+    if row == removed or not row.isRow(): continue
+    row.x[] = menuPad
+    row.y[] = y
+    row.w[] = w
+    y += row.h[]
+
+
+method init*(this: Menu) =
+  procCall this.super.init()
+
+  this.makeLayout:
+    visibility = binding: (if this.opened[]: visible else: collapsed)
+
+    on this.opened.changed:
+      # while opened the menu must be above all other content
+      if this.opened[]: this.layer = this.root.after
+      else: this.layer = nil
+
+    # close on escape always, on click outside of the menu and its owner area
+    this.gotSignal.connectTo this, signal:
+      if signal of WindowEvent and signal.WindowEvent.event of KeyEvent:
+        let e = (ref KeyEvent)(signal.WindowEvent.event)
+        if e.pressed and e.key == Key.escape:
+          this.opened[] = false
+
+      if signal of WindowEvent and signal.WindowEvent.event of MouseButtonEvent:
+        let e = (ref MouseButtonEvent)(signal.WindowEvent.event)
+        if e.pressed and not this.pressedInside() and
+            (this.ownerArea == nil or not this.ownerArea.pressedInside()):
+          this.opened[] = false
+
+    on ChildAdded:
+      if signal.child of MenuEntry:
+        signal.child.MenuEntry.contentW.changed.connectTo this: this.layoutRows()
+      this.layoutRows()
+
+    on ChildRemoved:
+      # the child is still among the childs here, so it is excluded by hand
+      if signal.child of MenuEntry:
+        disconnect(signal.child.MenuEntry.contentW.changed, this.eventHandler)
+      this.layoutRows(signal.child)
+
+    - MouseArea.new:  # background, takes the clicks that no row took, e.g. on a disabled entry
+      this.fill(parent)
+
+      - UiRect.new:
+        this.fill(parent)
+        radius = radius_default
+        color = binding: color_bg_button[]
+
+    # the rows don't reach the edges of the menu, so the border is drawn before them
+    # (and not layered: a layered child is drawn even while the menu is collapsed)
+    - UiRectBorder.new:
+      this.fill(parent)
+      radius = radius_default
+      borderWidth = borderWidth_default
+      color = binding: color_border_button[]
+
+    this.layoutRows()
+
+
+method init*(this: MenuEntry) =
+  procCall this.super.init()
+
+  doAssert this.parent of Menu, "MenuEntry must be composed inside a Menu"
+  this.menu = this.parent.Menu
+
+  this.makeLayout:
+    h = menuRowHeight
+    cursor = binding: (if this.enabled[]: pointingHand else: arrow)
+      # a disabled entry doesn't take the click
+    acceptedButtons = binding: (if this.enabled[]: {MouseButton.left} else: {})
+
+    contentW = binding:
+      let font = font_default.withSize(menuFontSize)
+      var w = menuCheckAreaWidth + font.layoutBounds(this.text[]).x
+      if this.shortcut[] != "":
+        w += menuShortcutGap + font.layoutBounds(this.shortcut[]).x
+      w
+
+    on this.clicked:
+      this.menu.opened[] = false
+
+    - UiRect.new:  # hover highlight
+      this.fill(parent)
+      radius = radius_default - 1
+      color = binding:
+        if not parent.enabled[]: color_bg_button[]
+        elif parent.pressed[]: color_bg_button_pressed[]
+        elif parent.hovered[]: color_bg_button_hovered[]
+        else: color_bg_button[]
+      addTransition this.color
+
+    --- UiSvgImage.new:  # check mark, only for checkable entries
+      <--- {update}: this.checkable[]
+
+      if not parent.checkable[]: break
+
+      x = menuPad + 2
+      centerY = parent.center
+      w = 12
+      h = 12
+      image = "check".icon.svg
+      color = binding:
+        if not parent.enabled[]: color_fg_disabled[]
+        elif parent.hovered[]: color_fg_active[]
+        else: color_fg[]
+      visibility = binding: (if parent.checked[]: visible else: collapsed)
+
+    - UiText.new:
+      x = menuPad + menuCheckAreaWidth
+      centerY = parent.center
+
+      font = font_default.withSize(menuFontSize)
+      text = binding: parent.text[]
+      color = binding:
+        if not parent.enabled[]: color_fg_disabled[]
+        elif parent.hovered[]: color_fg_active[]
+        else: color_fg[]
+      addTransition this.color
+
+    --- UiText.new:  # shortcut hint, only when there is one
+      <--- {update}: this.shortcut[]
+
+      if parent.shortcut[] == "": break
+
+      right = parent.right - menuPad
+      centerY = parent.center
+
+      font = font_default.withSize(menuFontSize)
+      text = parent.shortcut[]
+      color = binding:
+        if not parent.enabled[]: color_fg_disabled[]
+        elif parent.hovered[]: color_fg_active[]
+        else: color_fg_placeholder[]
+
+
+method init*(this: MenuSeparator) =
+  procCall this.super.init()
+
+  this.makeLayout:
+    h = menuRowHeight / 2
+
+    - UiRect.new:
+      x = menuPad
+      centerY = parent.center
+      w = binding: parent.w[] - menuPad * 2
+      h = 1
+      color = binding: color_border_button[]
 
 
 method init(this: MenuButton) =
   procCall this.super.init()
 
   this.makeLayout:
+    this.fillVertical(parent)
+
+    w = binding:
+      let font = font_default.withSize(menuFontSize)
+      2 * 7 + font.layoutBounds(root.text[]).x
+
     - UiRect.new:
       this.fill(parent)
-      radius = 4
+      radius = radius_default - 1
 
       color = binding:
         if root.opened[]:
@@ -104,207 +276,92 @@ method init(this: MenuButton) =
       addTransition this.color
 
     on this.clicked:
-      if root.menuBar.openedIndex[] == root.index:
-        root.menuBar.openedIndex[] = -1
-      else:
-        root.openMenu()
+      root.menu.opened[] = not root.menu.opened[]
 
-    on root.hovered.changed:
-      # hovering another menubar button while a menu is opened switches to it
-      if root.hovered[] and root.menuBar.openedIndex[] != -1 and root.menuBar.openedIndex[] != root.index:
-        root.openMenu()
+    opened = binding: root.menu.opened[]
 
-    on root.text.changed:
-      root.adjustButtonSize()
+    - Menu.new as root.menu:  # the dropdown
+      x = 0
+      y = binding: parent.h[]
 
-    opened = binding:
-      root.menuBar.openedIndex[] == root.index
-
-    --- Uiobj.new:  # dropdown, recreated when opened state or entries change  # todo: move to a separate component
-      <--- {update}: root.opened[]; root.entries[]
-
-      if root.opened[]:  # todo: `if ...: break` syntax for makeLayout
-        let font = font_default.withSize(menuFontSize)
-        let rowH = menuRowHeight
-
-        # the dropdown must be above all other menubar content
-        layer = after root.root
-
-        var maxTextW = 0'f32
-        var maxShortcutW = 0'f32
-        var rowsCount = 0'f32
-        for entry in root.entries[]:
-          if entry.isSeparator:
-            rowsCount += 0.5
-          else:
-            rowsCount += 1
-            (maxTextW) = max(maxTextW, font.layoutBounds(entry.text).x)
-            if entry.shortcut.len > 0:
-              (maxShortcutW) = max(maxShortcutW, font.layoutBounds(entry.shortcut).x)
-
-        w = menuPad * 2 + menuCheckAreaWidth + maxTextW +
-          (if maxShortcutW > 0: menuShortcutGap + maxShortcutW else: 0'f32) + 2
-        h = rowsCount * rowH + menuPad * 2
-        x = 0
-        y = parent.h[]
-
-        # close on escape always, on click outside of the dropdown and the menubar,
-        # clicks on the menubar are handled by the menubar buttons themselves
-        this.gotSignal.connectTo this, signal:
-          if signal of WindowEvent and signal.WindowEvent.event of KeyEvent:
-            let e = (ref KeyEvent)(signal.WindowEvent.event)
-            if e.pressed and e.key == Key.escape:
-              root.menuBar.openedIndex[] = -1
-
-          if signal of WindowEvent and signal.WindowEvent.event of MouseButtonEvent:
-            let e = (ref MouseButtonEvent)(signal.WindowEvent.event)
-            if e.pressed:
-              let pos = this.root.mouseState.pos - this.globalXy
-              if pos.x notin 0'f32..this.w[] or pos.y notin 0'f32..this.h[]:
-                let barPos = this.root.mouseState.pos - root.menuBar.globalXy
-                if barPos.x notin 0'f32..root.menuBar.w[] or barPos.y notin 0'f32..root.menuBar.h[]:
-                  root.menuBar.openedIndex[] = -1
-
-        - UiRect.new:
-          this.fill(parent)
-          radius = 5
-          color = color_bg_button[]
-
-        - UiRectBorder.new:
-          layer = after parent
-          this.fill(parent)
-          radius = 5
-          borderWidth = borderWidth_default
-          color = color_border_button[]
-
-        - Uiobj.new:  # rows
-          this.fill(parent, 0, menuPad)
-
-          var rowY = 0'f32
-          for entryI, entry in root.entries[]:
-            var entry = entry
-
-            if entry.isSeparator:
-              - UiRect.new:
-                x = menuPad
-                y = rowY + menuRowHeight / 2 - 6
-                w = parent.w[] - menuPad * 2
-                h = 1
-                color = color_border_button[]
-
-              rowY += menuRowHeight / 2
-
-            else:
-              # todo: unchecked checkable menu items are currently visually indistinguishable from uncheckable menu items, draw a box to indicate them
-              # todo: when no items in the menu have icon and is checkable, don't indent them
-              # todo: allow adding icons for menu items
-              let enabled = (entry.disabled == nil) or (not entry.disabled())
-              let checked = entry.checkable and entry.checked != nil and entry.checked()
-
-              - MouseArea.new:
-                x = 0
-                y = rowY
-                w = parent.w[]
-                h = rowH
-                cursor = pointingHand
-
-                - UiRect.new:
-                  this.fill(parent)
-                  radius = 4
-
-                  color = binding:
-                    if not enabled: color_bg_button[]
-                    elif parent.pressed[]: color_bg_button_pressed[]
-                    elif parent.hovered[]: color_bg_button_hovered[]
-                    else: color_bg_button[]
-
-                  addTransition this.color
-
-                if entry.checkable:
-                  - UiSvgImage.new:
-                    x = menuPad
-                    centerY = parent.center
-                    w = 12
-                    h = 12
-
-                    image = "check".icon.svg
-                    color = binding:
-                      if not enabled: color_fg_disabled[]
-                      elif parent.hovered[]: color_fg_active[]
-                      else: color_fg[]
-                    visibility = (if checked: visible else: collapsed)
-
-                - UiText.new:
-                  x = menuPad + menuCheckAreaWidth
-                  centerY = parent.center
-
-                  font = font
-                  text = entry.text
-                  color = binding:
-                    if not enabled: color_fg_disabled[]
-                    elif parent.hovered[]: color_fg_active[]
-                    else: color_fg[]
-
-                  addTransition this.color
-
-                if entry.shortcut.len > 0:
-                  - UiText.new:
-                    right = parent.right - menuPad
-                    centerY = parent.center
-
-                    font = font
-                    text = entry.shortcut
-                    color = binding:
-                      if not enabled: color_fg_disabled[]
-                      elif parent.hovered[]: color_fg_active[]
-                      else: color_fg_placeholder[]
-
-                on this.clicked:
-                  if not enabled: return
-                  if entry.action != nil:
-                    entry.action()
-                  root.menuBar.openedIndex[] = -1
-
-              rowY += rowH
+  this.newChildsObject = this.menu
 
 
-proc clearMenus*(this: MenuBar) =
-  ## removes all menus, e.g. to rebuild them in another language
-  let buttons = this.buttons
-  this.buttons = @[]
-  this.openedIndex[] = -1
-  for button in buttons:
-    delete button
+proc layoutButtons(this: MenuBar, removed: Uiobj = nil) =
+  var x = 0'f32
+  for child in this.childs:
+    if child == removed: continue
+    child.MenuButton.x[] = x
+    x += child.MenuButton.w[]
+  this.w[] = x
 
 
-proc addMenu*(this: MenuBar, title: string, entries: seq[MenuEntry]) =
-  ## adds a menu; to rebuild menus (e.g. in another language),
-  ## use `clearMenus` and add them again  # todo: this is why properties exist and are used everywhere in UI layer in sigui
-  let button = MenuButton()
-  button.menuBar = this
-  button.index = this.buttons.len
-  this.buttons.add button
+proc syncMenus(this: MenuBar) =
+  ## only the menu `openedIndex` points to is opened
+  if this.syncing: return
+  this.syncing = true
+  for i, child in this.childs:
+    child.MenuButton.menu.opened[] = (i == this.openedIndex[])
+  this.syncing = false
 
-  this.addChild(button)
-  # addChild doesn't run init; without this the button would have
-  # no contents and no click handlers
-  initIfNeeded(button)
 
-  button.text[] = title
-  button.entries[] = entries
-  button.h[] = this.h[]
-  button.adjustButtonSize()
+proc menuOpenedChanged(this: MenuBar, button: MenuButton) =
+  ## `openedIndex` follows the menu that was opened or closed by a click
+  if this.syncing: return
+  if button.menu.opened[]:
+    this.openedIndex[] = this.childs.find(button)
+  elif this.openedIndex[] == this.childs.find(button):
+    this.openedIndex[] = -1
 
-  this.h.changed.connectTo button.eventHandler:
-    button.h[] = this.h[]
 
-  button.w.changed.connectTo this.eventHandler:
-    this.layoutButtons()
+proc updateOpenedIndex(this: MenuBar, removed: Uiobj = nil) =
+  ## after buttons were added or removed
+  ## `openedIndex` is the index of the opened menu, -1 when all are closed
+  var index = -1
+  for i, child in this.childs:
+    if child != removed and child.MenuButton.menu.opened[]:
+      index = i
+  this.openedIndex[] = index
 
+
+proc hoveredChanged(this: MenuBar, button: MenuButton) =
+  ## hovering a button while a menu is opened switches to the menu of the button
+  if button.hovered[] and this.openedIndex[] != -1:
+    this.openedIndex[] = this.childs.find(button)
+
+
+proc addButton(this: MenuBar, button: MenuButton) =
+  button.menu.ownerArea = this
+  button.w.changed.connectTo this: this.layoutButtons()
+  button.menu.opened.changed.connectTo this: this.menuOpenedChanged(button)
+  button.hovered.changed.connectTo this: this.hoveredChanged(button)
   this.layoutButtons()
+  # the indices of the buttons could have changed
+  this.updateOpenedIndex()
+
+
+proc removeButton(this: MenuBar, button: MenuButton) =
+  button.menu.opened[] = false
+  disconnect(button.w.changed, this.eventHandler)
+  disconnect(button.menu.opened.changed, this.eventHandler)
+  disconnect(button.hovered.changed, this.eventHandler)
+  this.layoutButtons(button)
+  this.updateOpenedIndex(button)
 
 
 method init*(this: MenuBar) =
   procCall this.super.init()
 
   this.h[] = 30
+
+  this.makeLayout:
+    on this.openedIndex.changed:
+      this.syncMenus()
+
+    on ChildAdded:
+      if signal.child.parent == this:
+        this.addButton(signal.child.MenuButton)
+
+    on ChildRemoved:
+      if signal.child.parent == this:
+        this.removeButton(signal.child.MenuButton)

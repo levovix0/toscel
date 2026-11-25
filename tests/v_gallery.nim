@@ -8,7 +8,7 @@ let win =
 
 var menuBar: MenuBar
 var modal: ModalOverlay
-var wordWrap = true
+var wordWrap = true.property
 
 
 win.makeLayout:
@@ -20,30 +20,31 @@ win.makeLayout:
       parent.w[] = binding: this.w[] + parent.content.x[] + parent.content.margin.bottom
       parent.h[] = binding: this.h[] + parent.content.y[] + parent.content.margin.bottom
 
-      - MenuBar.new as (menuBar):
-        this.addMenu("File", @[
-          MenuEntry(text: "New", shortcut: "Ctrl+N"),
-          MenuEntry(text: "Open", shortcut: "Ctrl+O"),
-          menuSeparator(),
-          MenuEntry(text: "Exit"),
-        ])
+      - MenuBar() as (menuBar):
+        - MenuButton(text = "File"):
+          - MenuEntry(text = "New", shortcut = "Ctrl+N")
+          - MenuEntry(text = "Open", shortcut = "Ctrl+O")
+          - MenuSeparator()
+          - MenuEntry(text = "Exit")
 
-        this.addMenu("Edit", @[
-          MenuEntry(text: "Undo", shortcut: "Ctrl+Z"),
-          MenuEntry(text: "Redo", shortcut: "Ctrl+Shift+Z", disabled: proc(): bool = true),
-          menuSeparator(),
-          MenuEntry(text: "Word wrap", checkable: true, checked: proc(): bool = wordWrap, action: proc() = wordWrap = not wordWrap),
-        ])
+        - MenuButton(text = "Edit"):
+          - MenuEntry(text = "Undo", shortcut = "Ctrl+Z")
+          - MenuEntry(text = "Redo", shortcut = "Ctrl+Shift+Z", enabled = false)
+          - MenuSeparator()
+          - MenuEntry(text = "Word wrap", checkable = true):
+            checked = binding: wordWrap[]
+            on this.clicked: wordWrap[] = not wordWrap[]
 
-        this.addMenu("Settings", @[
-          MenuEntry(text: "Dark theme", shortcut: "Ctrl+T", checkable: true, checked: proc(): bool = currentToscelTheme[] == ttkDark, action: proc() =
-            setToscelTheme case currentToscelTheme[]
-              of ttkDark: ttkLight
-              of ttkLight: ttkDark
-          ),
-        ])
+        - MenuButton(text = "Settings"):
+          - MenuEntry(text = "Dark theme", shortcut = "Ctrl+T", checkable = true):
+            checked = binding: currentToscelTheme[] == ttkDark
+            on this.clicked:
+              setToscelTheme case currentToscelTheme[]
+                of ttkDark: ttkLight
+                of ttkLight: ttkDark
 
-        this.addMenu("Help", @[MenuEntry(text: "About")])
+        - MenuButton(text = "Help"):
+          - MenuEntry(text = "About")
 
       - Layout(row(), align = center, gap = 10):
         - Label(text = "Label")
@@ -59,7 +60,7 @@ win.makeLayout:
       - Button(text = "Show ModalOverlay"):
         on this.clicked: modal.opened[] = true
 
-  - ModalOverlay.new as (modal):
+  - ModalOverlay() as (modal):
     + this.content:
       w = 300
       h = 130
