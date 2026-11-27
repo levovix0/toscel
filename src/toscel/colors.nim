@@ -53,7 +53,7 @@ type
 
     color_border_panel* = "#404040".color
 
-    color_shadow* = "#00000060".color
+    color_shadow* = "#00000020".color
 
 
 const
@@ -118,7 +118,7 @@ const lightTheme* = ToscelTheme(
 
   color_border_panel: "#a0a0a0".color,
 
-  color_shadow: "#00000020".color,
+  color_shadow: "#00000010".color,
 )
 
 
