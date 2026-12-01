@@ -2,7 +2,7 @@
 
 a work-in-progress component library for sigui
 
-![example](examples/readme.png)
+![example](examples/v_gallery.png)
 
 ```nim
 import sigui, toscel
